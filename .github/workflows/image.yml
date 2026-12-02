@@ -77,9 +77,13 @@ jobs:
       # A re-run of an older run would rebuild its old commit and move the
       # master tag back, so master is published only from its current tip.
       - name: Check that this commit is the tip of master
+        env:
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           if [ "$GITHUB_REF" = refs/heads/master ]; then
-            tip=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/master | cut -f1)
+            # ls-remote matches ref name suffixes; keep the exact ref only.
+            tip=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/master |
+              awk '$2 == "refs/heads/master" {print $1}')
             if [ "$tip" != "$GITHUB_SHA" ]; then
               echo "::error::$GITHUB_SHA is not the tip of master ($tip); not publishing"
               exit 1
