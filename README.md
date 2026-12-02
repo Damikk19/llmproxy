@@ -377,7 +377,9 @@ port = 9095           # serve metrics on this separate port (recommended)
   in-flight requests on shutdown. A port that cannot be bound stops the
   startup with `Failed to start the metrics listener: [metrics] port = ...`
   and exit code 1. `metrics.port` must differ from `port`; `host` without
-  `port` is rejected. Not reloaded on SIGHUP.
+  `port` is rejected. `[metrics]` is not reloaded on SIGHUP: a changed
+  section logs `[metrics] changed in the config file; the change takes
+  effect only after a restart`.
 * **Without `port`** (the behaviour of earlier versions) the metrics are on
   the API port, so anyone who can reach the API can read them. The proxy
   logs a warning at startup: `Prometheus metrics are served at /metrics on

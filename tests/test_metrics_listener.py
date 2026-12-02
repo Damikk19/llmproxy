@@ -25,7 +25,7 @@ import aiohttp.test_utils
 import aiohttp.web
 
 from llmproxy import auth, config, metrics
-from llmproxy.app import create_app
+from llmproxy.app import create_app, reload_config
 from llmproxy.db import DatabaseError
 
 from . import mockbackend
@@ -345,6 +345,32 @@ class TestConfig(unittest.TestCase):
                     self.check(bad)
         with self.assertRaises(config.ConfigError):
             config.validate({"metrics": "yes"})
+
+
+class TestReload(unittest.TestCase):
+    """SIGHUP does not apply [metrics]; it must not look like it does."""
+
+    def reload(self, running, in_file):
+        app = aiohttp.web.Application()
+        app["config"] = {"_path": "dummy.toml", "backends": {},
+            "metrics": running}
+        with mock.patch("llmproxy.config.load",
+                return_value={"backends": {}, "metrics": in_file}):
+            reload_config(app)
+        return app
+
+    def test_changed_metrics_warn(self):
+        with self.assertLogs("aiohttp.web", "WARNING") as logs:
+            app = self.reload({"path": "/metrics"},
+                {"path": "/metrics", "port": 9095})
+        self.assertIn("[metrics] changed", logs.output[0])
+        self.assertIn("restart", logs.output[0])
+        # Nothing about the running listener changed.
+        self.assertEqual(app["config"]["metrics"], {"path": "/metrics"})
+
+    def test_unchanged_metrics_do_not_warn(self):
+        with self.assertNoLogs("aiohttp.web", "WARNING"):
+            self.reload({"port": 9095}, {"port": 9095})
 
 
 class TestConfigBackwardCompat(unittest.IsolatedAsyncioTestCase):

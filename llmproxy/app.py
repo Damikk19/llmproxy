@@ -128,6 +128,12 @@ def reload_config(app):
         app.logger.error("Failed reloading config: %s", e)
         return
 
+    # The metrics listener and route are set up once at startup; say so
+    # instead of letting "Config reloaded" suggest the change is live.
+    if cfg.get("metrics", {}) != app["config"].get("metrics", {}):
+        app.logger.warning("[metrics] changed in the config file; the change "
+            "takes effect only after a restart")
+
     # Only backends, rate limits (and the file-conversion poll limits),
     # provenance, budgets and auth cache settings are reloaded
     app["config"]["backends"] = cfg.get("backends", {})
