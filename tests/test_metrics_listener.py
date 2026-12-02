@@ -24,7 +24,7 @@ import aiohttp
 import aiohttp.test_utils
 import aiohttp.web
 
-from llmproxy import auth, config, metrics
+from llmproxy import auth, config, health, metrics
 from llmproxy.app import create_app, reload_config
 from llmproxy.db import DatabaseError
 
@@ -94,6 +94,21 @@ async def _get(port, path="/metrics", headers=None, method="GET"):
             return res.status, res.headers, await res.text()
 
 
+async def _raw(port, target, method="GET", headers=ORIGIN):
+    """Send one request with a verbatim request target (absolute form,
+    percent-encoding and dot segments untouched by a client library)."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    lines = ["%s %s HTTP/1.1" % (method, target), "Host: 127.0.0.1:%d" % port,
+        "Content-Length: 0", "Connection: close"]
+    lines += ["%s: %s" % kv for kv in headers.items()]
+    writer.write(("\r\n".join(lines) + "\r\n\r\n").encode())
+    data = await reader.read()
+    writer.close()
+    await writer.wait_closed()
+    head, _, body = data.partition(b"\r\n\r\n")
+    return int(head.split()[1]), head.decode("latin-1"), body
+
+
 def _cfg(db_path, **metrics_cfg):
     return {
         "timeout_connect": 1,
@@ -121,14 +136,40 @@ class _AppTestCase(aiohttp.test_utils.AioHTTPTestCase):
 class TestSeparateListener(_AppTestCase):
     async def get_application(self):
         self.port = aiohttp.test_utils.unused_port()
-        return await create_app(_cfg(self.db_path, host="127.0.0.1",
-            port=self.port))
+        cfg = _cfg(self.db_path, port=self.port)
+        cfg["host"] = "127.0.0.1"  # the API host; [metrics] host unset
+        return await create_app(cfg)
 
     async def test_api_listener_does_not_serve_metrics(self):
         for method in ("GET", "HEAD"):
             res = await self.client.request(method, "/metrics")
             self.assertEqual(res.status, 404, method)
             self.assertNotIn("llmproxy_", await res.text())
+
+    async def test_api_listener_never_serves_metrics(self):
+        # Every method and spelling of the path the router could map to it.
+        targets = ("/metrics", "/%6Detrics", "/%6d%65trics", "/metrics/",
+            "/metrics?x=1", "//metrics", "/./metrics", "/v1/../metrics",
+            "http://127.0.0.1:%d/metrics" % self.server.port)
+        for method in ("GET", "HEAD", "POST", "OPTIONS"):
+            for target in targets:
+                with self.subTest(method=method, target=target):
+                    status, _, body = await _raw(self.server.port, target,
+                        method)
+                    self.assertEqual(status, 404)
+                    self.assertNotIn(b"llmproxy_", body)
+
+    async def test_metrics_listener_binds_the_api_host(self):
+        # No [metrics] host: the API host (127.0.0.1 here), not 0.0.0.0.
+        self.assertEqual(
+            [addr[0] for addr in self.app["metrics_runner"].addresses],
+            ["127.0.0.1"])
+
+    async def test_preflight_on_metrics_listener_has_no_cors(self):
+        status, head, _ = await _raw(self.port, "/metrics", "OPTIONS",
+            dict(ORIGIN, **{"Access-Control-Request-Method": "GET"}))
+        self.assertEqual(status, 405)
+        self.assertNotIn("access-control-", head.lower())
 
     async def test_metrics_listener_serves_metrics_without_cors(self):
         status, headers, text = await _get(self.port, headers=ORIGIN)
@@ -314,6 +355,45 @@ class TestLifecycle(unittest.IsolatedAsyncioTestCase):
                 await create_app(self.cfg())
         self.assertTrue(_refuses(self.port))
         self.assertTrue(_bindable(self.port))
+
+
+class TestStartupOrder(unittest.IsolatedAsyncioTestCase):
+    """The metrics port answers while the proxy waits for the database, so
+    a liveness probe on it does not kill a pod that is only waiting."""
+
+    def setUp(self):
+        warnings.simplefilter("ignore", category=aiohttp.web.NotAppKeyWarning)
+        self.db_fd, self.db_path = tempfile.mkstemp()
+
+    def tearDown(self):
+        os.close(self.db_fd)
+        os.unlink(self.db_path)
+
+    async def test_metrics_served_while_waiting_for_the_database(self):
+        port = aiohttp.test_utils.unused_port()
+        health.DB_UP.set(0)  # as in a fresh process
+        waiting, release = asyncio.Event(), asyncio.Event()
+
+        async def check_db(app):
+            waiting.set()
+            await release.wait()
+            health._set_healthy(app, True)
+
+        with mock.patch("llmproxy.health.check_db", check_db):
+            task = asyncio.create_task(create_app(
+                _cfg(self.db_path, host="127.0.0.1", port=port)))
+            await asyncio.wait_for(waiting.wait(), 5)
+            try:
+                status, _, text = await _get(port)
+            finally:
+                release.set()
+                app = await task
+        server = aiohttp.test_utils.TestServer(app)
+        await server.start_server()
+        await server.close()
+
+        self.assertEqual(status, 200)
+        self.assertEqual(_value(text, "llmproxy_db_up"), 0)
 
 
 class TestConfig(unittest.TestCase):
@@ -528,6 +608,9 @@ class TestProcess(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(_bindable(self.metrics_port))
         self.assertTrue(_bindable(self.api_port))
         self.assertNotIn("on the API listener", out)
+        # API requests are in the access log, scrapes (dozens above) not.
+        self.assertIn('"POST /v1/chat/completions HTTP/1.1" 200', out)
+        self.assertNotIn('"GET /metrics', out)
 
         # The drained request was billed.
         with sqlite3.connect(self.db_path) as db:

@@ -248,6 +248,8 @@ async def create_app(cfg):
         metrics_runner = await metrics.start_listener(
             metrics_cfg.get("host", cfg.get("host")), metrics_cfg["port"],
             metrics_path)
+        # Kept on the app for introspection (runner.addresses).
+        app["metrics_runner"] = metrics_runner
         async def metrics_close(app):
             await metrics_runner.cleanup()
         app.on_cleanup.append(metrics_close)
