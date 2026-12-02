@@ -42,14 +42,38 @@ jobs:
   build:
     name: Build and push image
     needs: test
-    # workflow_dispatch can be started on any ref; publish only from master
-    # and from version tags.
-    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')
+    # Tags publish only on push (workflow_dispatch can select any tag, even
+    # one named "master"); dispatch publishes only from master.
+    if: >-
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/'))) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write # push the image to ghcr.io
     steps:
+      # Second line of defence behind the job condition above: the image tags
+      # are derived from the ref name, so refuse anything but master and a
+      # version tag (a tag named "master" or "latest" would overwrite them).
+      - name: Check that this ref may be published
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          case "$GITHUB_EVENT_NAME" in
+            push) ;;
+            workflow_dispatch)
+              [ "$GITHUB_REF" = refs/heads/master ] ||
+                fail "dispatch publishes only from master, got $GITHUB_REF" ;;
+            *) fail "event $GITHUB_EVENT_NAME may not publish" ;;
+          esac
+          case "$GITHUB_REF" in
+            refs/heads/master) ;;
+            refs/tags/*)
+              tag=${GITHUB_REF#refs/tags/}
+              [[ $tag =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] ||
+                fail "tag $tag is not a version tag" ;;
+            *) fail "ref $GITHUB_REF may not be published" ;;
+          esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
