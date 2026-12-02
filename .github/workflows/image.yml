@@ -74,6 +74,17 @@ jobs:
                 fail "tag $tag is not a version tag" ;;
             *) fail "ref $GITHUB_REF may not be published" ;;
           esac
+      # A re-run of an older run would rebuild its old commit and move the
+      # master tag back, so master is published only from its current tip.
+      - name: Check that this commit is the tip of master
+        run: |
+          if [ "$GITHUB_REF" = refs/heads/master ]; then
+            tip=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/master | cut -f1)
+            if [ "$tip" != "$GITHUB_SHA" ]; then
+              echo "::error::$GITHUB_SHA is not the tip of master ($tip); not publishing"
+              exit 1
+            fi
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
