@@ -41,6 +41,21 @@ Each backend must define `type`, which decides the endpoints it is served on:
 | `conversion` | `/v1/files/convert` |
 | `decision` | `/v1/systemone` (native), `/v1/decisions` (OpenAI Decisions subset) |
 
+### Request bodies
+
+Request bodies are bounded by `client_max_size` (upload routes) and
+`max_json_body` (every other endpoint); see
+[llmproxy/config.toml](llmproxy/config.toml). `multipart/form-data` is
+accepted only on `/v1/audio/transcriptions` and `/v1/files/convert`.
+
+Request bodies must be sent uncompressed. A request whose body has a
+`Content-Encoding` other than `identity` (`gzip`, `deflate`, `br`, ...) gets
+`415 Unsupported Media Type` with `Accept-Encoding: identity`, before
+authentication and without the body being read or decompressed.
+
+**Upgrading:** earlier versions decompressed such bodies; a client that
+compresses its request bodies has to stop doing so.
+
 ### Decision backends
 
 - `/v1/systemone`: native Basal format; types `noul`, `choice`, `score`,
