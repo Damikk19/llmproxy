@@ -57,7 +57,13 @@ Request bodies must be sent uncompressed. A request whose body has a
 authentication and without the body being read or decompressed.
 
 **Upgrading:** earlier versions decompressed such bodies; a client that
-compresses its request bodies has to stop doing so.
+compresses its request bodies has to stop doing so. Any value other than
+`identity` is rejected, including a header that does not describe a
+compression at all (e.g. `Content-Encoding: utf-8`) on a body that is not
+compressed: earlier versions served such requests. Rejected requests are
+counted in `llmproxy_requests_total{status="415"}` (see
+[Monitoring](#monitoring-prometheus-metrics)), which shows whether any
+client is affected after the rollout.
 
 ### Decision backends
 
