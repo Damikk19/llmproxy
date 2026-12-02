@@ -543,6 +543,13 @@ class TestConfigBackwardCompat(unittest.IsolatedAsyncioTestCase):
                     os.unlink(path)
 
 
+def _default_sigint():
+    # A test runner started as a background job of a non-interactive shell
+    # (`python -m unittest &`) ignores SIGINT, and the child would inherit
+    # that: the proxy then never sees the Ctrl-C the tests send.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 class TestProcess(unittest.IsolatedAsyncioTestCase):
     """The real entry point: signals, startup errors, startup warning."""
 
@@ -574,7 +581,8 @@ class TestProcess(unittest.IsolatedAsyncioTestCase):
 
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "llmproxy", "-c", path, cwd=REPO,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            preexec_fn=_default_sigint)
         self.addAsyncCleanup(self.kill, proc)
         return proc
 
