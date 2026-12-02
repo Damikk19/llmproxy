@@ -70,6 +70,8 @@ def validate(cfg):
                 raise ConfigError(
                     "provenance.generator must be a non-empty string")
 
+    _validate_metrics(cfg)
+
     db = cfg.get("db", {})
     for key in ("startup_timeout", "health_interval"):
         if key in db:
@@ -184,6 +186,30 @@ def validate(cfg):
             reserve = meta.get("reasoning", {}).get("reserve_content_tokens")
             if reserve is not None and default is not None and reserve >= default:
                 raise ConfigError('Backend "%s" reserve must be below default budget' % name)
+
+
+def _validate_metrics(cfg):
+    m = cfg.get("metrics", {})
+    if type(m) is not dict:
+        raise ConfigError("metrics must be a table")
+    if "path" in m and (type(m["path"]) is not str
+            or not m["path"].startswith("/")):
+        raise ConfigError('metrics.path must be a string starting with "/"')
+    if "host" in m:
+        if type(m["host"]) is not str or not m["host"].strip():
+            raise ConfigError("metrics.host must be a non-empty string")
+        # Without a port the metrics stay on the API listener, so a lone host
+        # would only look like the endpoint had been moved.
+        if "port" not in m:
+            raise ConfigError("metrics.host requires metrics.port")
+    if "port" in m:
+        port = m["port"]
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ConfigError(
+                "metrics.port must be an integer between 1 and 65535")
+        if port == cfg.get("port"):
+            raise ConfigError("metrics.port must differ from port (the API "
+                "listener)")
 
 
 def _validate_budget_options(options, prefix, global_options=False):

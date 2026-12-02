@@ -1,7 +1,8 @@
 """Prometheus metrics for llmproxy.
 
-Exposes a ``/metrics`` endpoint (via app.py) suitable for scraping by
-Prometheus.  The following metric families are provided:
+Exposes a ``/metrics`` endpoint suitable for scraping by Prometheus: on a
+separate listener when ``[metrics] port`` is set (``listener_ctx``), otherwise
+on the API listener (app.py).  The following metric families are provided:
 
   llmproxy_requests_total{method, path, status}
       Counter — total HTTP requests received by the proxy.
@@ -47,6 +48,7 @@ Prometheus.  The following metric families are provided:
 """
 
 import contextlib
+import logging
 import time
 
 import aiohttp.web
@@ -55,6 +57,14 @@ import prometheus_client.core
 
 # All metrics share the default global registry.
 _REGISTRY = prometheus_client.core.REGISTRY
+
+DEFAULT_PATH = "/metrics"
+
+# Seconds the dedicated listener waits for in-flight scrapes on shutdown.
+# A scrape never awaits anything, so this only bounds a stuck client.
+LISTENER_SHUTDOWN_TIMEOUT = 5
+
+logger = logging.getLogger(__name__)
 
 DECISION_ERRORS_TOTAL = prometheus_client.Counter(
     "llmproxy_decision_errors_total", "Invalid decision backend responses", ["model", "reason"])
@@ -319,3 +329,47 @@ async def metrics_handler(req):
         body=data,
         headers={"Content-Type": prometheus_client.CONTENT_TYPE_LATEST},
     )
+
+
+# ---------------------------------------------------------------------------
+# Dedicated listener ([metrics] port)
+# ---------------------------------------------------------------------------
+
+class ListenerError(Exception):
+    """The dedicated metrics listener could not be started."""
+
+
+def create_app(path=DEFAULT_PATH):
+    """Application that serves only the metrics endpoint.
+
+    It has none of the API middlewares on purpose: no CORS headers, no
+    request id, no database gate, and scrapes are not counted in the request
+    metrics, because they are not API traffic.
+    """
+    app = aiohttp.web.Application()
+    app.router.add_get(path, metrics_handler)
+    return app
+
+
+async def start_listener(host, port, path=DEFAULT_PATH):
+    """Serve metrics on host:port; returns the runner, cleanup() stops it.
+
+    Runs in the same process and event loop as the API, so it exposes the
+    same registry. Raises ListenerError when the port cannot be bound.
+    """
+    # handle_signals stays False (the default): the API runner owns
+    # SIGINT/SIGTERM, and a second runner would remove its handlers on
+    # cleanup. access_log=None: scrapes are not API traffic.
+    runner = aiohttp.web.AppRunner(create_app(path), access_log=None,
+        shutdown_timeout=LISTENER_SHUTDOWN_TIMEOUT)
+    await runner.setup()
+    site = aiohttp.web.TCPSite(runner, host, port)
+    try:
+        await site.start()
+    except OSError as e:
+        await runner.cleanup()
+        raise ListenerError("[metrics] port = %s: %s" %
+            (port, e.strerror or e)) from e
+    logger.info("Serving Prometheus metrics on a separate listener: "
+        "http://%s:%s%s", host or "*", port, path)
+    return runner

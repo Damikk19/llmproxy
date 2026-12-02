@@ -198,9 +198,16 @@ async def create_app(cfg):
 
     # Prometheus metrics endpoint.  The path is configurable; defaults
     # to "/metrics".  When disabled the endpoint is simply not registered.
+    # With [metrics] port it is served ONLY by a separate listener (started
+    # below) and the API listener answers 404 for it. Without a port it stays
+    # on the API listener, as before, so probes and scrapes pointed at it keep
+    # working; main() then warns that anyone who can reach the API can read
+    # it.
     metrics_cfg = cfg.get("metrics", {})
-    if metrics_cfg.get("enabled", True):
-        metrics_path = metrics_cfg.get("path", "/metrics")
+    metrics_enabled = metrics_cfg.get("enabled", True)
+    metrics_path = metrics_cfg.get("path", metrics.DEFAULT_PATH)
+    separate_metrics = metrics_enabled and "port" in metrics_cfg
+    if metrics_enabled and not separate_metrics:
         routes.append(aiohttp.web.get(metrics_path, metrics.metrics_handler))
         app["metrics_path"] = metrics_path
 
@@ -219,7 +226,28 @@ async def create_app(cfg):
     app["config"] = cfg
     app["db_state"] = health.DbState()
 
-    await health.check_db(app)
+    # The separate metrics listener is started here, not in a startup hook:
+    # a port that cannot be bound then fails create_app() before anything
+    # else needs closing (aiohttp's run_app skips the cleanup when a startup
+    # hook fails). Started before the database wait so Prometheus sees
+    # llmproxy_db_up = 0 meanwhile. Stopped in on_cleanup, i.e. only after the
+    # API has drained its in-flight requests on SIGTERM, so scrapes keep
+    # working during the drain.
+    metrics_runner = None
+    if separate_metrics:
+        metrics_runner = await metrics.start_listener(
+            metrics_cfg.get("host", cfg.get("host")), metrics_cfg["port"],
+            metrics_path)
+        async def metrics_close(app):
+            await metrics_runner.cleanup()
+        app.on_cleanup.append(metrics_close)
+
+    try:
+        await health.check_db(app)
+    except BaseException:
+        if metrics_runner is not None:
+            await metrics_runner.cleanup()
+        raise
     app.cleanup_ctx.append(health.monitor_ctx)
 
     timeout = aiohttp.ClientTimeout(
@@ -269,9 +297,17 @@ def main():
     except config.ConfigError as e:
         logging.critical("Invalid config: %s", e)
         sys.exit(1)
+    except metrics.ListenerError as e:
+        logging.critical("Failed to start the metrics listener: %s", e)
+        sys.exit(1)
     except DatabaseError:
         # check_db already logged why; exit non-zero so the restart is visible.
         sys.exit(1)
+
+    if metrics_path := app.get("metrics_path"):
+        logging.warning("Prometheus metrics are served at %s on the API "
+            "listener, without authentication; set [metrics] port to serve "
+            "them on a separate listener instead.", metrics_path)
 
     if hasattr(signal, "SIGHUP"):
         loop.add_signal_handler(signal.SIGHUP,

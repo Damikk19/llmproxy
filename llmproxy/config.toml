@@ -75,6 +75,16 @@ enabled = true
 # Path under which the metrics endpoint is served.
 path = "/metrics"
 
+# Serve metrics on a separate listener (plain HTTP, no TLS, no CORS) instead
+# of the API listener. Metrics carry per-user labels and live traffic, so in
+# production set a port here and keep it off the public Service/Ingress.
+# With a port set the API listener answers 404 for the path above; without one
+# the metrics stay on the API listener (backward compatible) and the proxy
+# logs a warning at startup. host defaults to the API host. Not reloaded on
+# SIGHUP. See "Upgrading" in the README's Monitoring section.
+#port = 9095
+#host = "0.0.0.0"
+
 [db]
 
 # Database URI
