@@ -1,3 +1,4 @@
+name: Image
 on:
   push:
     branches: [master]
@@ -15,6 +16,7 @@ concurrency:
 
 jobs:
   test:
+    name: Unit tests
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -38,6 +40,7 @@ jobs:
             '
 
   build:
+    name: Build and push image
     needs: test
     # workflow_dispatch can be started on any ref; publish only from master
     # and from version tags.
@@ -45,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
+      packages: write # push the image to ghcr.io
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
