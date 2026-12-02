@@ -42,9 +42,10 @@ def _model_error(f_req, message, code):
 # ValueError (bad JSON, text not valid in its charset, an int over Python's
 # digit limit, a bad multipart boundary or base64), LookupError (unknown
 # charset), RuntimeError (JSON nested too deep, unknown transfer encoding),
-# HttpProcessingError (bad multipart part headers), RequestPayloadError (body
-# doesn't match its Content-Encoding) and AssertionError (truncated multipart
-# body, part without a name).
+# HttpProcessingError (bad multipart part headers), RequestPayloadError (the
+# HTTP parser failed on the body; compressed bodies never get this far, see
+# app.limit_request_body) and AssertionError (truncated multipart body, part
+# without a name).
 _MALFORMED_BODY_ERRORS = (ValueError, LookupError, RuntimeError,
     AssertionError, http_exceptions.HttpProcessingError,
     aiohttp.web.RequestPayloadError)

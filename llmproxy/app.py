@@ -13,7 +13,8 @@ import yarl
 
 from . import (
     audio, auth, budget, chat, config, decision_openai, decisions, embeddings,
-    files, health, messages, metrics, ratelimit, realtime, responses, web,
+    errors, files, health, messages, metrics, ratelimit, realtime, responses,
+    web,
 )
 from .db import DatabaseError, shutdown_all
 
@@ -88,8 +89,47 @@ async def close_db(req, handler):
 JSON_BODY_LIMIT = 32 * 1024 * 1024  # default cap for non-upload endpoints
 
 
+def _has_content_coding(req):
+    """True if the request declares a Content-Encoding other than identity.
+
+    Covers every way a coding can be listed: any case, surrounding
+    whitespace, a comma-separated list ("gzip, identity") and the header
+    repeated. Empty list members are ignored."""
+    for value in req.headers.getall(aiohttp.hdrs.CONTENT_ENCODING, ()):
+        for coding in value.split(","):
+            coding = coding.strip().lower()
+            if coding and coding != "identity":
+                return True
+    return False
+
+
+def _unsupported_content_encoding(req):
+    exc = errors.json_error(req, aiohttp.web.HTTPUnsupportedMediaType,
+        "Compressed request bodies are not supported. Send the body without "
+        "Content-Encoding.",
+        openai_type="invalid_request_error",
+        anthropic_type="invalid_request_error",
+        code="unsupported_content_encoding",
+        # RFC 7694: tell the client which codings are acceptable.
+        headers={"Accept-Encoding": "identity"})
+    # The body is never read. aiohttp still discards what the client keeps
+    # sending (for at most lingering_time, without decoding it), but the
+    # connection is not reused afterwards.
+    exc.force_close()
+    return exc
+
+
 @aiohttp.web.middleware
 async def limit_request_body(req, handler):
+    # No endpoint takes a compressed request body. Request decompression is
+    # off (handler_args in create_app), so a compressed body would only reach
+    # the handler as bytes it cannot parse; reject it here instead, before the
+    # handler's auth and before any of the body is read. Bodiless requests
+    # (GET, the realtime WebSocket upgrade, CORS preflight) have nothing to
+    # decode and are let through whatever they declare.
+    if req.body_exists and _has_content_coding(req):
+        raise _unsupported_content_encoding(req)
+
     # client_max_size must be large enough for audio uploads, but that would let
     # a client buffer gigabytes of JSON on the text endpoints and OOM the
     # single-worker proxy. For non-audio routes: bound the bytes ACTUALLY read
@@ -149,8 +189,16 @@ async def create_app(cfg):
     # default (1 MiB) would reject audio/PDF uploads with 413, so it is
     # configurable and defaults high enough for transcription and file
     # conversion (matches the whisper microservice's 2 GiB limit).
+    #
+    # auto_decompress=False: aiohttp would otherwise inflate a gzip/deflate/br
+    # request body in its HTTP parser, in one piece and before any middleware
+    # or client_max_size check runs, so a small compressed body could allocate
+    # far more memory than any body limit allows, before the request is even
+    # authenticated. No endpoint accepts compressed bodies (limit_request_body
+    # answers them with 415).
     app = aiohttp.web.Application(
         client_max_size=cfg.get("client_max_size", 2 * 1024 ** 3),
+        handler_args={"auto_decompress": False},
         middlewares=[
             metrics.metrics_middleware,
             assign_request_id,

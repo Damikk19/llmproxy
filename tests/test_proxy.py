@@ -918,32 +918,6 @@ class TestMalformedBody(LLMProxyAppTestCase):
                     self.assertEqual(msg,
                         "Malformed multipart/form-data body.")
 
-    async def test_body_not_matching_content_encoding_is_400(self):
-        # aiohttp decompresses by Content-Encoding and fails the read with
-        # RequestPayloadError when the body isn't actually compressed.
-        form = (b'--xyz\r\nContent-Disposition: form-data; name="model"\r\n'
-            b"\r\nmywhisper\r\n--xyz--\r\n")
-        cases = [
-            ("/v1/chat/completions", b'{"model": "mymodel"}',
-                "application/json", "Could not decode the request body."),
-            ("/v1/messages", b'{"model": "mymodel"}',
-                "application/json", "Could not decode the request body."),
-            ("/v1/audio/transcriptions", form,
-                "multipart/form-data; boundary=xyz",
-                "Malformed multipart/form-data body."),
-            ("/v1/files/convert", form,
-                "multipart/form-data; boundary=xyz",
-                "Malformed multipart/form-data body."),
-        ]
-        for encoding in ("gzip", "deflate"):
-            for path, body, content_type, expected in cases:
-                with self.subTest(encoding=encoding, path=path):
-                    req = self.client.request("POST", path, data=body,
-                        headers={**self.AUTH, "Content-Type": content_type,
-                            "Content-Encoding": encoding})
-                    msg = await self._assert_400(req, path)
-                    self.assertEqual(msg, expected)
-
     async def test_failed_multipart_releases_spooled_files(self):
         # The file part is spooled to a temp file before a later part fails
         # the parse. That file must be released (and so closed) right away,
