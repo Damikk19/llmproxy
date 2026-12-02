@@ -301,6 +301,41 @@ class TestConfig(unittest.TestCase):
             config.validate({"metrics": "yes"})
 
 
+class TestConfigBackwardCompat(unittest.IsolatedAsyncioTestCase):
+    """[metrics] sections a proxy started with before must still start.
+
+    A config the new validation rejects is a pod that no longer comes up
+    after an image update, with no config change."""
+
+    STARTED_BEFORE = (
+        {},
+        {"enabled": True, "path": "/metrics"},
+        {"path": ""},  # served at "/"
+        {"path": "/m/{x}"},
+        {"enabled": False},
+        {"enabled": False, "path": "nope"},
+        {"enabled": False, "path": 1},
+        {"enabled": False, "host": "", "port": "x"},
+    )
+
+    def setUp(self):
+        warnings.simplefilter("ignore", category=aiohttp.web.NotAppKeyWarning)
+
+    async def test_configs_that_started_before_still_start(self):
+        for metrics_cfg in self.STARTED_BEFORE:
+            with self.subTest(metrics=metrics_cfg):
+                fd, path = tempfile.mkstemp()
+                try:
+                    config.validate({"port": 8080, "metrics": metrics_cfg})
+                    server = aiohttp.test_utils.TestServer(
+                        await create_app(_cfg(path, **metrics_cfg)))
+                    await server.start_server()
+                    await server.close()
+                finally:
+                    os.close(fd)
+                    os.unlink(path)
+
+
 class TestProcess(unittest.IsolatedAsyncioTestCase):
     """The real entry point: signals, startup errors, startup warning."""
 

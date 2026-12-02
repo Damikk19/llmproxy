@@ -192,9 +192,16 @@ def _validate_metrics(cfg):
     m = cfg.get("metrics", {})
     if type(m) is not dict:
         raise ConfigError("metrics must be a table")
+    # A disabled section is ignored, as it always was: rejecting its leftover
+    # options would only stop a proxy from starting that used to start.
+    if not m.get("enabled", True):
+        return
+    # Same rule as aiohttp's router (which used to be the only check): ""
+    # (served at "/") or an absolute path.
     if "path" in m and (type(m["path"]) is not str
-            or not m["path"].startswith("/")):
-        raise ConfigError('metrics.path must be a string starting with "/"')
+            or m["path"] and not m["path"].startswith("/")):
+        raise ConfigError('metrics.path must be "" or a string starting '
+            'with "/"')
     if "host" in m:
         if type(m["host"]) is not str or not m["host"].strip():
             raise ConfigError("metrics.host must be a non-empty string")
