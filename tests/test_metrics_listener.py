@@ -215,6 +215,51 @@ class TestCompatMode(_AppTestCase):
         self.assertEqual(res.headers["Access-Control-Allow-Origin"], "*")
 
 
+class TestCompatModePaths(unittest.IsolatedAsyncioTestCase):
+    """No CORS on the metrics however the path is configured or spelled."""
+
+    CASES = (
+        # (configured path, request paths that the router serves it at)
+        ("/metrics", ("/metrics", "/%6Detrics")),
+        ("", ("/",)),
+        ("/m/{x}", ("/m/abc", "/m/other")),
+    )
+
+    def setUp(self):
+        warnings.simplefilter("ignore", category=aiohttp.web.NotAppKeyWarning)
+
+    async def test_no_cors_on_any_spelling(self):
+        preflight = dict(ORIGIN, **{"Access-Control-Request-Method": "GET"})
+        for configured, request_paths in self.CASES:
+            fd, db_path = tempfile.mkstemp()
+            app = await create_app(_cfg(db_path, path=configured))
+            try:
+                async with aiohttp.test_utils.TestClient(
+                        aiohttp.test_utils.TestServer(app)) as client:
+                    for path in request_paths:
+                        for method, headers, status in (
+                                ("GET", ORIGIN, 200),
+                                ("HEAD", ORIGIN, 200),
+                                ("OPTIONS", preflight, 200)):
+                            with self.subTest(configured=configured,
+                                    path=path, method=method):
+                                res = await client.request(method, path,
+                                    headers=headers)
+                                self.assertEqual(res.status, status)
+                                if method == "GET":
+                                    self.assertIn("llmproxy_",
+                                        await res.text())
+                                for name in CORS_HEADERS:
+                                    self.assertNotIn(name, res.headers)
+                    # The API around it keeps its CORS headers.
+                    res = await client.get("/readyz", headers=ORIGIN)
+                    self.assertEqual(
+                        res.headers["Access-Control-Allow-Origin"], "*")
+            finally:
+                os.close(fd)
+                os.unlink(db_path)
+
+
 class TestDisabled(_AppTestCase):
     async def get_application(self):
         self.port = aiohttp.test_utils.unused_port()

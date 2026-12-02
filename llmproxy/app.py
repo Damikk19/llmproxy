@@ -67,8 +67,13 @@ async def add_cors_headers(req, handler):
             raise
         res = aiohttp.web.Response()
     # Metrics are for the scraper, never for a browser on another origin.
-    if req.path == req.app.get("metrics_path"):
-        return res
+    # Recognised by their route, for any method (so the preflight too), not
+    # by comparing paths: path = "" is served at "/" and a path may be a
+    # template, and the route matches exactly what the router serves.
+    if (resource := req.app.get("metrics_resource")) is not None:
+        _, allowed_methods = await resource.resolve(req)
+        if allowed_methods:
+            return res
     res.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
     res.headers["Access-Control-Expose-Headers"] = budget.EXPOSE_HEADERS
     if o := req.app["config"].get("http_origin"):
@@ -207,11 +212,10 @@ async def create_app(cfg):
     metrics_enabled = metrics_cfg.get("enabled", True)
     metrics_path = metrics_cfg.get("path", metrics.DEFAULT_PATH)
     separate_metrics = metrics_enabled and "port" in metrics_cfg
-    if metrics_enabled and not separate_metrics:
-        routes.append(aiohttp.web.get(metrics_path, metrics.metrics_handler))
-        app["metrics_path"] = metrics_path
-
     app.add_routes(routes)
+    if metrics_enabled and not separate_metrics:
+        app["metrics_resource"] = app.router.add_get(metrics_path,
+            metrics.metrics_handler).resource
 
     # The metrics middleware bounds its `path` label to the routes we actually
     # serve; derive that set from the router (not a hand-maintained list) so a
@@ -304,10 +308,10 @@ def main():
         # check_db already logged why; exit non-zero so the restart is visible.
         sys.exit(1)
 
-    if metrics_path := app.get("metrics_path"):
+    if (resource := app.get("metrics_resource")) is not None:
         logging.warning("Prometheus metrics are served at %s on the API "
             "listener, without authentication; set [metrics] port to serve "
-            "them on a separate listener instead.", metrics_path)
+            "them on a separate listener instead.", resource.canonical or "/")
 
     if hasattr(signal, "SIGHUP"):
         loop.add_signal_handler(signal.SIGHUP,
