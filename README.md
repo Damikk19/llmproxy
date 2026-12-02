@@ -6,6 +6,9 @@ HTTP proxy that sits between end users and LLM servers and bills them per token.
 
 * Python >=3.11
 * Python packages from [pyproject.toml](pyproject.toml) (dependencies)
+* aiohttp 3.10 or newer: the proxy refuses to start on an older aiohttp,
+  whose multipart parser decompresses form fields that declare a
+  `Content-Encoding`, with no size limit
 
 ## Quick start
 

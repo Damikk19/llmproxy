@@ -9,13 +9,16 @@ arbitrary amount of memory.
 import asyncio
 import gzip
 import json
+import logging
 import tracemalloc
+import unittest
 import zlib
 from unittest import mock
 
+import aiohttp
 import multidict
 
-from llmproxy import auth
+from llmproxy import app as llmproxy_app, auth, proxy
 
 from .test_proxy import LLMProxyAppTestCase
 
@@ -227,3 +230,105 @@ class TestContentEncoding(LLMProxyAppTestCase):
                     self.assertTrue(res.startswith(b"HTTP/1.1 415 "), res[:80])
                     self.assertLess(peak, INFLATED_SIZE // 4)
                     self.assertEqual(self.backend.app["paths"][seen:], [])
+
+    async def test_multipart_part_content_encoding_is_not_decoded(self):
+        # The request itself is uncompressed, but a form-data part declares
+        # its own Content-Encoding. RFC 7578 (section 4.8) says to ignore it:
+        # the part reaches the handler (and the backend) exactly as sent,
+        # never inflated in the proxy, and bytes that are not valid deflate
+        # are not an error either. aiohttp before 3.9.4 decompressed such a
+        # part in post(), whole and with no size limit (see
+        # app.MIN_AIOHTTP_VERSION); this test fails on such a version.
+        raw_deflate = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+        parts = {
+            "deflate": raw_deflate.compress(b"\0" * INFLATED_SIZE)
+                + raw_deflate.flush(),
+            "gzip": _bomb("gzip"),
+            "deflate (invalid)": b"not deflate data",
+        }
+
+        received = []
+        read_body = proxy._read_body
+
+        async def capture(f_req):
+            body = await read_body(f_req)
+            for name, value in body.items():
+                if isinstance(value, aiohttp.web.FileField):
+                    data = value.file.read()
+                    value.file.seek(0)
+                else:
+                    data = value
+                received.append((name, data))
+            return body
+
+        patcher = mock.patch("llmproxy.proxy._read_body", capture)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        for encoding, part in parts.items():
+            for disposition in ('name="prompt"',
+                    'name="file"; filename="a.wav"'):
+                with self.subTest(encoding=encoding, part=disposition):
+                    form = (b'--xyz\r\nContent-Disposition: form-data; '
+                        b'name="model"\r\n\r\nmywhisper\r\n'
+                        b"--xyz\r\nContent-Disposition: form-data; "
+                        + disposition.encode() + b"\r\n"
+                        b"Content-Type: application/octet-stream\r\n"
+                        b"Content-Encoding: "
+                        + encoding.split()[0].encode() + b"\r\n\r\n"
+                        + part + b"\r\n--xyz--\r\n")
+                    received.clear()
+                    tracemalloc.start()
+                    try:
+                        req = self.client.request("POST",
+                            "/v1/audio/transcriptions", data=form,
+                            headers={**self.AUTH, "Content-Type":
+                                "multipart/form-data; boundary=xyz"})
+                        async with req as res:
+                            status = res.status
+                            await res.read()
+                        _, peak = tracemalloc.get_traced_memory()
+                    finally:
+                        tracemalloc.stop()
+
+                    self.assertEqual(status, 200)
+                    name = disposition.split('"')[1]
+                    data = [data for n, data in received if n == name]
+                    self.assertEqual(len(data), 1)
+                    # Compared by length first: a decoded part would make the
+                    # failure message 16 MiB long.
+                    self.assertEqual(len(data[0]), len(part))
+                    self.assertTrue(data[0] == part, "the part was altered")
+                    self.assertLess(peak, INFLATED_SIZE // 4)
+
+
+class TestAiohttpVersion(unittest.TestCase):
+    def test_minimum_version(self):
+        for version in ("3.10.0", "3.10.9", "3.10.11", "3.11.0rc1", "3.13.2",
+                "4.0.0a1"):
+            with self.subTest(version=version):
+                self.assertTrue(
+                    llmproxy_app.aiohttp_version_supported(version))
+        for version in ("3.9.3", "3.9.5", "3.8.6", "2.3.10", "", "dev"):
+            with self.subTest(version=version):
+                self.assertFalse(
+                    llmproxy_app.aiohttp_version_supported(version))
+
+        # The aiohttp the tests run on is one the proxy accepts.
+        self.assertTrue(llmproxy_app.aiohttp_version_supported())
+
+    def test_start_is_refused_on_old_aiohttp(self):
+        args = mock.Mock(config=None, create_config=False)
+        with mock.patch.object(aiohttp, "__version__", "3.9.3"), \
+                mock.patch.object(llmproxy_app.parser, "parse_args",
+                    return_value=args), \
+                mock.patch.object(llmproxy_app.config, "load",
+                    return_value={"log_level": "INFO"}), \
+                mock.patch.object(llmproxy_app, "create_app",
+                    side_effect=AssertionError("app created")), \
+                self.assertLogs(level=logging.CRITICAL) as logs, \
+                self.assertRaises(SystemExit) as exit:
+            llmproxy_app.main()
+
+        self.assertEqual(exit.exception.code, 1)
+        self.assertIn("aiohttp 3.9.3 is not supported", logs.output[0])

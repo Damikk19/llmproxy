@@ -3,6 +3,7 @@ import asyncio
 import functools
 import logging
 import pathlib
+import re
 import signal
 import ssl
 import sys
@@ -87,6 +88,27 @@ async def close_db(req, handler):
 
 
 JSON_BODY_LIMIT = 32 * 1024 * 1024  # default cap for non-upload endpoints
+
+
+# Oldest aiohttp the proxy runs on (pyproject.toml: aiohttp ~= 3.10.9).
+# Request-level Content-Encoding is refused by limit_request_body, but a
+# multipart/form-data part can declare its own. aiohttp before 3.9.4
+# decompresses such a part while post() parses an upload, in one piece and
+# with no size limit; newer versions leave form-data parts as sent (RFC 7578
+# section 4.8). The upload routes rely on that, so main() refuses to start
+# on an older aiohttp rather than parse uploads with it.
+MIN_AIOHTTP_VERSION = (3, 10)
+
+
+def aiohttp_version_supported(version=None):
+    """True if the aiohttp version string is MIN_AIOHTTP_VERSION or newer.
+
+    An unparsable version is treated as unsupported."""
+    if version is None:
+        version = aiohttp.__version__
+    m = re.match(r"(\d+)\.(\d+)", version)
+    return (m is not None
+        and tuple(int(part) for part in m.groups()) >= MIN_AIOHTTP_VERSION)
 
 
 def _has_content_coding(req):
@@ -302,6 +324,12 @@ def main():
 
     log_fmt = "%(asctime)s %(levelname)s %(message)s"
     logging.basicConfig(format=log_fmt, level=cfg["log_level"])
+
+    if not aiohttp_version_supported():
+        logging.critical("aiohttp %s is not supported, llmproxy needs "
+            "aiohttp >= %s", aiohttp.__version__,
+            ".".join(map(str, MIN_AIOHTTP_VERSION)))
+        sys.exit(1)
 
     loop = asyncio.new_event_loop()
 
