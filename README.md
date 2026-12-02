@@ -443,7 +443,8 @@ fails.
      liveness probe on the API port instead.
 
 3. **Service** — add the metrics port (see [k8s/service.yaml](k8s/service.yaml)).
-   Do not route an Ingress, LoadBalancer or NodePort to it.
+   Do not route an Ingress, LoadBalancer or NodePort to it, and keep the
+   Service `ClusterIP`.
 
    ```yaml
    ports:
@@ -468,16 +469,41 @@ fails.
    Standalone Prometheus: change the target from `<host>:8080` to
    `<host>:9095`, with `scheme: http` even if the API uses TLS.
 
-5. **NetworkPolicy** — if the pods are isolated by a NetworkPolicy that
-   allows the Prometheus namespace only to port 8080, allow it to port 9095
-   too, or the scrape times out. Once every pod runs the new config,
-   Prometheus no longer needs 8080.
+5. **NetworkPolicy** — the metrics port must be reachable from the
+   Prometheus namespace only: never from the ingress controller and never
+   from outside the cluster. Allow it explicitly, from that namespace alone
+   (not in the same rule as the ingress controller's access to 8080):
 
-6. **Check** after the rollout: the Prometheus target is `up` on the
-   `metrics` port, `GET /metrics` on the API port returns `404`, the pods
-   are `Ready`, and the startup log has `Serving Prometheus metrics on a
-   separate listener` and no `served at /metrics on the API listener`
-   warning.
+   ```yaml
+   ingress:
+     - from:
+         - namespaceSelector:
+             matchLabels:
+               kubernetes.io/metadata.name: monitoring  # Prometheus namespace
+       ports:
+         - port: 9095
+           protocol: TCP
+   ```
+
+   If no NetworkPolicy isolates the pods, any pod in the cluster can read
+   the metrics; add one. If one already allows Prometheus to 8080 only, the
+   scrape of 9095 times out until you add the rule above. Once every pod
+   runs the new config, Prometheus no longer needs 8080.
+
+6. **Check** after the rollout, independently of `log_level`:
+
+   ```sh
+   kubectl -n <namespace> port-forward pod/<pod> 18080:8080 19095:9095 &
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/metrics  # 404
+   curl -s http://127.0.0.1:19095/metrics | grep -c '^llmproxy_'            # > 0
+   curl -s -o /dev/null -w '%{http_code}\n' https://<public host>/metrics   # 404
+   ```
+
+   and the Prometheus target is `up` on the `metrics` port and the pods are
+   `Ready`. The log confirms it too (the startup line `Serving Prometheus
+   metrics on a separate listener` is INFO, so it is missing at
+   `log_level = "WARNING"`; the `served at /metrics on the API listener`
+   warning must be absent at any level).
 
 Order: apply the Service and NetworkPolicy changes first (an extra Service
 port and an allowed port are harmless to old pods), then roll out the config
