@@ -395,81 +395,32 @@ port = 9095           # serve metrics on this separate port (recommended)
 Earlier versions served `/metrics` only on the API port, and deployments
 commonly point three things at it: the Prometheus scrape, the liveness probe
 and the readiness probe. Deploying this version without config changes keeps
-all three working (and logs the warning above). To close the endpoint on the
-API port, change all of them in **one rollout**: once `[metrics] port` is
-set, `GET /metrics` on the API port returns `404`, so a probe still pointing
-there fails (new pods never become ready, so the rollout stalls, and the
-liveness probe restarts them in a loop) and a scrape still pointing there
-fails.
+all three working (and logs the warning above).
 
-1. **Config** — add a port to `[metrics]`:
+Once `[metrics] port` is set, `GET /metrics` on the API port returns `404`.
+A pod that runs with the new config and the old probes therefore never
+becomes ready, and its liveness probe restarts it in a loop. So the config,
+the probes, the ports and the image must change **in one edit of the
+Deployment**:
 
-   ```toml
-   [metrics]
-   enabled = true
-   path = "/metrics"
-   port = 9095
-   ```
+* Put the new config in a **new** Secret (or ConfigMap), e.g.
+  `llmproxy-config-v2`, and switch the Deployment's volume to it in that
+  edit. Do not edit the Secret the running pods use: an old pod restarted
+  for any reason (crash, node drain) would read the new config with the
+  old probes.
+* Pin the image by **digest** (`image: <registry>/llmproxy@sha256:...`).
+  With a mutable tag (e.g. `:master` and `imagePullPolicy: Always`) a
+  restart can pull different code, and `kubectl rollout undo` brings back
+  whatever the tag points to now, not what ran before.
+* Before the change, record the digest that runs now:
+  `kubectl -n <namespace> get pod <pod> -o jsonpath='{.status.containerStatuses[0].imageID}'`.
+  If the current Deployment uses a mutable tag, first pin it to that
+  digest (same code, an otherwise no-op rollout), so that the rollback
+  below returns to exactly that.
 
-2. **Pod spec (Deployment)** — declare the port and move the probes off
-   `/metrics` on the API port:
+Steps, in this order:
 
-   ```yaml
-   ports:
-     - name: http
-       containerPort: 8080
-     - name: metrics
-       containerPort: 9095
-   readinessProbe:            # was: GET /metrics on 8080
-     httpGet:
-       path: /readyz          # 503 while the database is unreachable
-       port: 8080
-   livenessProbe:             # was: GET /metrics on 8080
-     httpGet:
-       path: /metrics         # answered by the event loop, no database
-       port: 9095
-   ```
-
-   * Readiness → `GET /readyz` on the API port: it answers `200`, or `503`
-     while the database is unreachable, so such a pod leaves the Service
-     instead of accepting requests it cannot bill.
-   * Liveness → `GET /metrics` on the metrics port: answered by the same
-     event loop as the API, so a hung process fails it, but it does not
-     depend on the database. Do **not** use `/readyz` for liveness: a
-     database outage would then restart every replica.
-   * Keep the timings you have. If you add a `startupProbe`, its window must
-     be longer than `[db] startup_timeout` (default 300 s).
-   * If `[metrics]` is disabled there is no metrics port: use a `tcpSocket`
-     liveness probe on the API port instead.
-
-3. **Service** — add the metrics port (see [k8s/service.yaml](k8s/service.yaml)).
-   Do not route an Ingress, LoadBalancer or NodePort to it, and keep the
-   Service `ClusterIP`.
-
-   ```yaml
-   ports:
-     - name: http
-       port: 8080
-       targetPort: 8080
-     - name: metrics
-       port: 9095
-       targetPort: 9095
-   ```
-
-4. **ServiceMonitor / PodMonitor** — scrape the `metrics` port instead of
-   `http` (see [k8s/servicemonitor.yaml](k8s/servicemonitor.yaml) and
-   [k8s/podmonitor.yaml](k8s/podmonitor.yaml)):
-
-   ```yaml
-   endpoints:            # podMetricsEndpoints in a PodMonitor
-     - port: metrics     # was: http
-       path: /metrics
-   ```
-
-   Standalone Prometheus: change the target from `<host>:8080` to
-   `<host>:9095`, with `scheme: http` even if the API uses TLS.
-
-5. **NetworkPolicy** — the metrics port must be reachable from the
+1. **NetworkPolicy** — the metrics port must be reachable from the
    Prometheus namespace only: never from the ingress controller and never
    from outside the cluster. Allow it explicitly, from that namespace alone
    (not in the same rule as the ingress controller's access to 8080):
@@ -490,13 +441,91 @@ fails.
    scrape of 9095 times out until you add the rule above. Once every pod
    runs the new config, Prometheus no longer needs 8080.
 
+2. **Service** — add the metrics port (see [k8s/service.yaml](k8s/service.yaml)).
+   Do not route an Ingress, LoadBalancer or NodePort to it, and keep the
+   Service `ClusterIP`. Harmless to the old pods.
+
+   ```yaml
+   ports:
+     - name: http
+       port: 8080
+       targetPort: 8080
+     - name: metrics
+       port: 9095
+       targetPort: 9095
+   ```
+
+3. **New Secret** with the current config plus a port in `[metrics]`
+   (nothing uses it yet):
+
+   ```toml
+   [metrics]
+   enabled = true
+   path = "/metrics"
+   port = 9095
+   ```
+
+4. **Deployment, one edit** — the new Secret, the image by digest, the
+   ports and the probes together:
+
+   ```yaml
+   containers:
+     - name: llmproxy
+       image: <registry>/llmproxy@sha256:<digest of this version>
+       ports:
+         - name: http
+           containerPort: 8080
+         - name: metrics
+           containerPort: 9095
+       readinessProbe:            # was: GET /metrics on 8080
+         httpGet:
+           path: /readyz          # 503 while the database is unreachable
+           port: 8080
+       livenessProbe:             # was: GET /metrics on 8080
+         httpGet:
+           path: /metrics         # answered by the event loop, no database
+           port: 9095
+   volumes:
+     - name: config
+       secret:
+         secretName: llmproxy-config-v2   # was: the old Secret
+   ```
+
+   * Readiness → `GET /readyz` on the API port: it answers `200`, or `503`
+     while the database is unreachable, so such a pod leaves the Service
+     instead of accepting requests it cannot bill.
+   * Liveness → `GET /metrics` on the metrics port: answered by the same
+     event loop as the API, so a hung process fails it, but it does not
+     depend on the database (the listener is up while the proxy still
+     waits for it at startup). Do **not** use `/readyz` for liveness: a
+     database outage would then restart every replica.
+   * Keep the timings you have. If you add a `startupProbe`, its window must
+     be longer than `[db] startup_timeout` (default 300 s).
+   * If `[metrics]` is disabled there is no metrics port: use a `tcpSocket`
+     liveness probe on the API port instead.
+
+5. **ServiceMonitor / PodMonitor** — scrape the `metrics` port instead of
+   `http` (see [k8s/servicemonitor.yaml](k8s/servicemonitor.yaml) and
+   [k8s/podmonitor.yaml](k8s/podmonitor.yaml)):
+
+   ```yaml
+   endpoints:            # podMetricsEndpoints in a PodMonitor
+     - port: metrics     # was: http
+       path: /metrics
+   ```
+
+   Standalone Prometheus: change the target from `<host>:8080` to
+   `<host>:9095`, with `scheme: http` even if the API uses TLS. Until the
+   monitor is switched the new pods are not scraped (`404`): expect a scrape
+   gap of about one rollout, and an `up == 0` alert may fire meanwhile.
+
 6. **Check** after the rollout, independently of `log_level`:
 
    ```sh
    kubectl -n <namespace> port-forward pod/<pod> 18080:8080 19095:9095 &
    curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/metrics  # 404
    curl -s http://127.0.0.1:19095/metrics | grep -c '^llmproxy_'            # > 0
-   curl -s -o /dev/null -w '%{http_code}\n' https://<public host>/metrics   # 404
+   curl -s -o /dev/null -w '%{http_code}\n' https://<public host>/metrics   # 404 (or your ingress block's code)
    ```
 
    and the Prometheus target is `up` on the `metrics` port and the pods are
@@ -505,12 +534,19 @@ fails.
    `log_level = "WARNING"`; the `served at /metrics on the API listener`
    warning must be absent at any level).
 
-Order: apply the Service and NetworkPolicy changes first (an extra Service
-port and an allowed port are harmless to old pods), then roll out the config
-and the Deployment together, then switch the ServiceMonitor/PodMonitor. Until
-the monitor is switched the new pods are not scraped (`404`); switched
-earlier, the old pods are not (connection refused) — either way expect a
-scrape gap of about one rollout, and an `up == 0` alert may fire meanwhile.
+7. **Clean up** (optional) — remove Prometheus's access to 8080 from the
+   NetworkPolicy. If you blocked `/metrics` at the ingress as a stopgap,
+   lift that block last, after the check above. Keep the old Secret until
+   you no longer need the rollback.
+
+**Rollback**: `kubectl -n <namespace> rollout undo deployment/<name>`
+restores the previous pod template in one step: the old Secret, probes,
+ports and image together. This returns to the previous code only if that
+template referenced the image by digest (see above). If it used a mutable
+tag, do not use `rollout undo`: edit the Deployment back to the old Secret
+and probes with `image` set to the recorded digest, again in one edit. Then
+point the monitor back at `http`. The Service port and the NetworkPolicy
+rule can stay.
 
 Dashboards and alerts keep working: the metric names and labels are the
 same, only the scrape target moves. One visible change: scrapes and probes
@@ -518,9 +554,6 @@ used to be counted in `llmproxy_requests_total{path="/metrics"}`; scrapes
 are no longer counted at all and the probes now count under `/readyz`, so a
 request-rate panel that sums all paths drops by the former scrape and probe
 rate.
-
-Rollback: remove `port` from `[metrics]` and point the probes and the
-monitor back at `http` (`/metrics` on 8080).
 
 ### Available metrics
 
