@@ -66,6 +66,9 @@ async def add_cors_headers(req, handler):
         if e.method != "OPTIONS":
             raise
         res = aiohttp.web.Response()
+    # Metrics are for the scraper, never for a browser on another origin.
+    if req.path == req.app.get("metrics_path"):
+        return res
     res.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
     res.headers["Access-Control-Expose-Headers"] = budget.EXPOSE_HEADERS
     if o := req.app["config"].get("http_origin"):
@@ -199,6 +202,7 @@ async def create_app(cfg):
     if metrics_cfg.get("enabled", True):
         metrics_path = metrics_cfg.get("path", "/metrics")
         routes.append(aiohttp.web.get(metrics_path, metrics.metrics_handler))
+        app["metrics_path"] = metrics_path
 
     app.add_routes(routes)
 
