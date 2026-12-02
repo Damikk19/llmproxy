@@ -7,6 +7,7 @@ headers, and that listener must start and stop together with the app.
 
 import asyncio
 import hashlib
+import importlib.util
 import os
 import pathlib
 import re
@@ -393,7 +394,7 @@ class TestProcess(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    async def start(self, extra="", metrics_port=True):
+    async def start(self, extra="", metrics_port=True, db=None):
         lines = [
             'log_level = "INFO"',
             'host = "127.0.0.1"',
@@ -405,7 +406,7 @@ class TestProcess(unittest.IsolatedAsyncioTestCase):
         ]
         if metrics_port:
             lines.append("port = %d" % self.metrics_port)
-        lines += ["[db]", 'uri = "sqlite://%s"' % self.db_path, extra]
+        lines += ["[db]", db or 'uri = "sqlite://%s"' % self.db_path, extra]
         path = os.path.join(self.tmp.name, "config.toml")
         with open(path, "w") as f:
             f.write("\n".join(lines) + "\n")
@@ -506,6 +507,29 @@ class TestProcess(unittest.IsolatedAsyncioTestCase):
         with sqlite3.connect(self.db_path) as db:
             rows = db.execute("SELECT count(*) FROM event_oneoff").fetchone()
         self.assertGreater(rows[0], 0)
+
+    @unittest.skipUnless(importlib.util.find_spec("motor"), "needs motor")
+    async def test_metrics_served_while_waiting_for_the_database(self):
+        # Nothing listens on this port: the proxy keeps retrying the database.
+        proc = await self.start(db="\n".join([
+            'uri = "mongodb://127.0.0.1:%d/?serverSelectionTimeoutMS=100"' %
+                aiohttp.test_utils.unused_port(),
+            "startup_timeout = 60",
+        ]))
+        await self.wait_up(proc, self.metrics_port, "/metrics")
+        _, _, text = await _get(self.metrics_port)
+        self.assertEqual(_value(text, "llmproxy_db_up"), 0)
+        self.assertTrue(_refuses(self.api_port))
+
+        # Ctrl-C while waiting: the listener must not be awaited on from a
+        # coroutine that is being closed (GeneratorExit).
+        proc.send_signal(signal.SIGINT)
+        out, _ = await asyncio.wait_for(proc.communicate(), 20)
+        out = out.decode()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("KeyboardInterrupt", out)
+        self.assertNotIn("GeneratorExit", out)
+        self.assertTrue(_bindable(self.metrics_port))
 
     async def test_busy_metrics_port_fails_startup_clearly(self):
         busy = socket.create_server(("127.0.0.1", self.metrics_port))

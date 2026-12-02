@@ -248,7 +248,9 @@ async def create_app(cfg):
 
     try:
         await health.check_db(app)
-    except BaseException:
+    except (Exception, asyncio.CancelledError):
+        # Not BaseException: on GeneratorExit/KeyboardInterrupt the loop may
+        # be going away and must not be awaited on.
         if metrics_runner is not None:
             await metrics_runner.cleanup()
         raise
