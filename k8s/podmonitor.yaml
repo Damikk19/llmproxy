@@ -18,10 +18,14 @@ metadata:
     app: llm-billing-proxy
 spec:
   podMetricsEndpoints:
-    - port: http
-      # If the container port is named "http", use the name above.
-      # If it uses a numeric port, use:
-      #   targetPort: 8080
+    - port: metrics
+      # The container port named "metrics" (the [metrics] port, 9095 in the
+      # sample config); declare it in the Pod spec:
+      #   ports:
+      #     - name: metrics
+      #       containerPort: 9095
+      # Without a named container port, use instead:
+      #   targetPort: 9095
       path: /metrics
       interval: 15s
       scrapeTimeout: 10s

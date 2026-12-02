@@ -348,6 +348,11 @@ This endpoint can be scraped by Prometheus to monitor request volume,
 error rates, backend latency, and token usage — enabling alerts when
 traffic spikes or error rates increase.
 
+The metrics are not for the public: they carry a `user` label (the api-key
+comment, i.e. the key owner's name), the models in use and who is connected
+right now, and the endpoint has no authentication. Serve them on a separate
+port that only Prometheus can reach.
+
 ### Configuration
 
 Metrics are controlled by the `[metrics]` section in
@@ -357,7 +362,137 @@ Metrics are controlled by the `[metrics]` section in
 [metrics]
 enabled = true        # set to false to disable the /metrics endpoint
 path = "/metrics"     # path under which metrics are served
+port = 9095           # serve metrics on this separate port (recommended)
+#host = "0.0.0.0"     # address of the metrics listener; default: the API host
 ```
+
+* **With `port`** the metrics are served by a separate listener in the same
+  process (same counters), and only there: the API port answers `404` for
+  `path`. The metrics listener serves nothing but `path` (no `/readyz`, no
+  API), always plain HTTP (no TLS even when `cert`/`key` are set), without
+  CORS headers, and its scrapes are neither counted in
+  `llmproxy_requests_total` nor written to the access log. It starts before
+  the database wait at startup (so `llmproxy_db_up` is visible while the
+  proxy waits for the database) and closes after the API has finished its
+  in-flight requests on shutdown. A port that cannot be bound stops the
+  startup with `Failed to start the metrics listener: [metrics] port = ...`
+  and exit code 1. `metrics.port` must differ from `port`; `host` without
+  `port` is rejected. Not reloaded on SIGHUP.
+* **Without `port`** (the behaviour of earlier versions) the metrics are on
+  the API port, so anyone who can reach the API can read them. The proxy
+  logs a warning at startup: `Prometheus metrics are served at /metrics on
+  the API listener, without authentication; ...`. This mode is kept only so
+  that upgrading does not break existing probes and scrape configs; move to
+  a separate port (see Upgrading below).
+* In both modes the metrics response never carries CORS headers
+  (`http_origin` applies to the API only), so a web page on another origin
+  cannot read it from a visitor's browser.
+
+### Upgrading: moving metrics off the API port
+
+Earlier versions served `/metrics` only on the API port, and deployments
+commonly point three things at it: the Prometheus scrape, the liveness probe
+and the readiness probe. Deploying this version without config changes keeps
+all three working (and logs the warning above). To close the endpoint on the
+API port, change all of them in **one rollout**: once `[metrics] port` is
+set, `GET /metrics` on the API port returns `404`, so a probe still pointing
+there fails (new pods never become ready, so the rollout stalls, and the
+liveness probe restarts them in a loop) and a scrape still pointing there
+fails.
+
+1. **Config** — add a port to `[metrics]`:
+
+   ```toml
+   [metrics]
+   enabled = true
+   path = "/metrics"
+   port = 9095
+   ```
+
+2. **Pod spec (Deployment)** — declare the port and move the probes off
+   `/metrics` on the API port:
+
+   ```yaml
+   ports:
+     - name: http
+       containerPort: 8080
+     - name: metrics
+       containerPort: 9095
+   readinessProbe:            # was: GET /metrics on 8080
+     httpGet:
+       path: /readyz          # 503 while the database is unreachable
+       port: 8080
+   livenessProbe:             # was: GET /metrics on 8080
+     httpGet:
+       path: /metrics         # answered by the event loop, no database
+       port: 9095
+   ```
+
+   * Readiness → `GET /readyz` on the API port: it answers `200`, or `503`
+     while the database is unreachable, so such a pod leaves the Service
+     instead of accepting requests it cannot bill.
+   * Liveness → `GET /metrics` on the metrics port: answered by the same
+     event loop as the API, so a hung process fails it, but it does not
+     depend on the database. Do **not** use `/readyz` for liveness: a
+     database outage would then restart every replica.
+   * Keep the timings you have. If you add a `startupProbe`, its window must
+     be longer than `[db] startup_timeout` (default 300 s).
+   * If `[metrics]` is disabled there is no metrics port: use a `tcpSocket`
+     liveness probe on the API port instead.
+
+3. **Service** — add the metrics port (see [k8s/service.yaml](k8s/service.yaml)).
+   Do not route an Ingress, LoadBalancer or NodePort to it.
+
+   ```yaml
+   ports:
+     - name: http
+       port: 8080
+       targetPort: 8080
+     - name: metrics
+       port: 9095
+       targetPort: 9095
+   ```
+
+4. **ServiceMonitor / PodMonitor** — scrape the `metrics` port instead of
+   `http` (see [k8s/servicemonitor.yaml](k8s/servicemonitor.yaml) and
+   [k8s/podmonitor.yaml](k8s/podmonitor.yaml)):
+
+   ```yaml
+   endpoints:            # podMetricsEndpoints in a PodMonitor
+     - port: metrics     # was: http
+       path: /metrics
+   ```
+
+   Standalone Prometheus: change the target from `<host>:8080` to
+   `<host>:9095`, with `scheme: http` even if the API uses TLS.
+
+5. **NetworkPolicy** — if the pods are isolated by a NetworkPolicy that
+   allows the Prometheus namespace only to port 8080, allow it to port 9095
+   too, or the scrape times out. Once every pod runs the new config,
+   Prometheus no longer needs 8080.
+
+6. **Check** after the rollout: the Prometheus target is `up` on the
+   `metrics` port, `GET /metrics` on the API port returns `404`, the pods
+   are `Ready`, and the startup log has `Serving Prometheus metrics on a
+   separate listener` and no `served at /metrics on the API listener`
+   warning.
+
+Order: apply the Service and NetworkPolicy changes first (an extra Service
+port and an allowed port are harmless to old pods), then roll out the config
+and the Deployment together, then switch the ServiceMonitor/PodMonitor. Until
+the monitor is switched the new pods are not scraped (`404`); switched
+earlier, the old pods are not (connection refused) — either way expect a
+scrape gap of about one rollout, and an `up == 0` alert may fire meanwhile.
+
+Dashboards and alerts keep working: the metric names and labels are the
+same, only the scrape target moves. One visible change: scrapes and probes
+used to be counted in `llmproxy_requests_total{path="/metrics"}`; scrapes
+are no longer counted at all and the probes now count under `/readyz`, so a
+request-rate panel that sums all paths drops by the former scrape and probe
+rate.
+
+Rollback: remove `port` from `[metrics]` and point the probes and the
+monitor back at `http` (`/metrics` on 8080).
 
 ### Available metrics
 
@@ -380,8 +515,9 @@ path = "/metrics"     # path under which metrics are served
 If you run Prometheus Operator (kube-prometheus-stack), the full path
 from deploy to Grafana is:
 
-1. **Deploy** the new llmproxy version — the `/metrics` endpoint is
-   active on port 8080 by default.
+1. **Deploy** the new llmproxy version with `[metrics] port = 9095` in its
+   config, the `metrics` port in the Pod spec and in the Service, and the
+   probes from [Upgrading](#upgrading-moving-metrics-off-the-api-port).
 
 2. **Create a ServiceMonitor** so Prometheus Operator automatically
    starts scraping:
@@ -429,7 +565,7 @@ scrape_configs:
   - job_name: "llmproxy"
     metrics_path: /metrics
     static_configs:
-      - targets: ["llm-billing-proxy:8080"]
+      - targets: ["llm-billing-proxy:9095"]  # the [metrics] port
 ```
 
 See [examples/prometheus-scrape.yml](examples/prometheus-scrape.yml) for

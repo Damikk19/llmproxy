@@ -7,6 +7,9 @@ services:
       #- llm-billing-proxy.crt  # TLS cert and key if needed, see also below
       #- llm-billing-proxy.key
     ports: [8080:8080]  # set HOST_PORT:CONTAINER_PORT here
+    # Do NOT publish the metrics port ([metrics] port, e.g. 9095) like the
+    # API: put Prometheus on the same network, or bind it to localhost only:
+    #   ports: [8080:8080, 127.0.0.1:9095:9095]
     #networks: [l3out]  # networks if needed
     #expose: ["8080/tcp"]  # expose if using networks
     #volumes:

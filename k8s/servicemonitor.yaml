@@ -7,7 +7,9 @@
 #   kubectl apply -f k8s/servicemonitor.yaml
 #
 # Prerequisites:
-#   - llmproxy must be exposed via a Kubernetes Service on port 8080
+#   - llmproxy must serve metrics on a separate port ([metrics] port = 9095
+#     in its config) and its Service must expose that port under the name
+#     "metrics" (see service.yaml)
 #   - The Prometheus instance must select this ServiceMonitor via its
 #     serviceMonitorSelector (see below — adjust the label to match
 #     your Prometheus Operator setup).
@@ -15,7 +17,8 @@
 # How it works:
 #   1. Prometheus Operator sees the new ServiceMonitor CRD
 #   2. It finds the Service matching the selector below
-#   3. It scrapes /metrics on every pod behind that Service
+#   3. It scrapes /metrics on the "metrics" port of every pod behind that
+#      Service (never the public API port)
 #   4. Metrics appear in Prometheus under job_name "llmproxy"
 #
 # ── Common gotcha: label matching ──────────────────────────────────
@@ -51,10 +54,10 @@ spec:
       # Adjust if your Service uses different labels.
       app: llm-billing-proxy
   endpoints:
-    - port: http
-      # If your Service uses named port "http", use the name above.
-      # If it uses a numeric port, replace with:
-      #   targetPort: 8080
+    - port: metrics
+      # The Service port named "metrics" (the [metrics] port). If the
+      # Service has no port name for it, use instead:
+      #   targetPort: 9095
       path: /metrics
       interval: 15s
       scrapeTimeout: 10s

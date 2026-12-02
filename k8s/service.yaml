@@ -1,8 +1,8 @@
 # Example Kubernetes Service for llmproxy.
 #
 # Only needed if llmproxy is not already exposed via a Service.
-# If you already have a Service, skip this file and adjust the labels
-# in servicemonitor.yaml to match your existing Service.
+# If you already have a Service, skip this file, add the "metrics" port
+# below to it and adjust the labels in servicemonitor.yaml to match it.
 
 apiVersion: v1
 kind: Service
@@ -18,4 +18,13 @@ spec:
     - name: http
       port: 8080
       targetPort: 8080
+      protocol: TCP
+    # Prometheus metrics ([metrics] port in the config). Cluster-internal
+    # only: never route an Ingress, a LoadBalancer or a NodePort to it --
+    # the metrics carry per-user labels and live traffic. If a
+    # NetworkPolicy isolates the pods, allow this port from the
+    # Prometheus namespace.
+    - name: metrics
+      port: 9095
+      targetPort: 9095
       protocol: TCP
