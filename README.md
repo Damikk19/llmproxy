@@ -412,11 +412,33 @@ Deployment**:
   With a mutable tag (e.g. `:master` and `imagePullPolicy: Always`) a
   restart can pull different code, and `kubectl rollout undo` brings back
   whatever the tag points to now, not what ran before.
-* Before the change, record the digest that runs now:
-  `kubectl -n <namespace> get pod <pod> -o jsonpath='{.status.containerStatuses[0].imageID}'`.
-  If the current Deployment uses a mutable tag, first pin it to that
-  digest (same code, an otherwise no-op rollout), so that the rollback
-  below returns to exactly that.
+* The digest of this version: resolve the tag you deploy and check that
+  the image was built from the commit you mean (the `revision` label is
+  the commit, e.g. the merge commit):
+
+  ```sh
+  docker buildx imagetools inspect <registry>/llmproxy:<tag> --format '{{json .Manifest.Digest}}'
+  docker buildx imagetools inspect <registry>/llmproxy@sha256:<digest> \
+      --format '{{index .Image.Config.Labels "org.opencontainers.image.revision"}}'
+  ```
+
+* Before the change, record the digest that runs now, for every replica:
+  `kubectl -n <namespace> get pods -l <selector> -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[0].imageID}{"\n"}{end}'`.
+  With a mutable tag the replicas may run different digests (pulled at
+  different times): record all of them, pick one (check its `revision`
+  label as above) and pin the current Deployment to it first (a rollout
+  with the current probes and config; it changes code only for replicas
+  that ran another digest), so that the rollback below returns to exactly
+  that.
+* If your manifests live in files (a configuration repository, GitOps),
+  make all the changes below as **one change to those files** and apply
+  it from there. An imperative edit is undone by the next apply of the old
+  file, which brings back the mutable tag and the probes on `/metrics`.
+* If the config Secret is generated (e.g. by an External Secrets
+  `ExternalSecret`), create a new generator whose target is the new
+  Secret instead of creating that Secret by hand.
+* Tell whoever edits the config (e.g. adds a backend): from now on the
+  config lives in the new Secret. A change to the old one has no effect.
 
 Steps, in this order:
 
@@ -545,8 +567,11 @@ ports and image together. This returns to the previous code only if that
 template referenced the image by digest (see above). If it used a mutable
 tag, do not use `rollout undo`: edit the Deployment back to the old Secret
 and probes with `image` set to the recorded digest, again in one edit. Then
-point the monitor back at `http`. The Service port and the NetworkPolicy
-rule can stay.
+point the monitor back at `http`, and if step 7 already removed
+Prometheus's access to 8080, restore it. If step 7 already lifted an
+ingress block on `/metrics`, put it back **before** the rollback: the old
+version serves the metrics on the API port again. The Service port and the
+NetworkPolicy rule for 9095 can stay.
 
 Dashboards and alerts keep working: the metric names and labels are the
 same, only the scrape target moves. One visible change: scrapes and probes
