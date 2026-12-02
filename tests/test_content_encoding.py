@@ -17,6 +17,7 @@ from unittest import mock
 
 import aiohttp
 import multidict
+import prometheus_client
 
 from llmproxy import app as llmproxy_app, auth, proxy
 
@@ -230,6 +231,21 @@ class TestContentEncoding(LLMProxyAppTestCase):
                     self.assertTrue(res.startswith(b"HTTP/1.1 415 "), res[:80])
                     self.assertLess(peak, INFLATED_SIZE // 4)
                     self.assertEqual(self.backend.app["paths"][seen:], [])
+
+    async def test_415_is_counted_in_metrics(self):
+        # Refused bodies show up in llmproxy_requests_total like any other
+        # error, so the rollout can be watched for clients that still
+        # compress (or send a stray Content-Encoding).
+        def count():
+            return prometheus_client.REGISTRY.get_sample_value(
+                "llmproxy_requests_total", {"method": "POST",
+                    "path": "/v1/chat/completions", "status": "415"}) or 0
+
+        before = count()
+        await self._assert_415("/v1/chat/completions", _bomb("gzip"),
+            {**self.AUTH, "Content-Type": "application/json",
+                "Content-Encoding": "gzip"})
+        self.assertEqual(count(), before + 1)
 
     async def test_multipart_part_content_encoding_is_not_decoded(self):
         # The request itself is uncompressed, but a form-data part declares

@@ -918,6 +918,36 @@ class TestMalformedBody(LLMProxyAppTestCase):
                     self.assertEqual(msg,
                         "Malformed multipart/form-data body.")
 
+    async def test_body_payload_error_is_400(self):
+        # RequestPayloadError (aiohttp failed to read the body) is the
+        # client's fault: 400 in its format, never a 500, never forwarded.
+        # Compressed bodies used to reach this path; they are now refused
+        # with 415 before any read (tests/test_content_encoding.py), so the
+        # read failure is injected here.
+        form = (b'--xyz\r\nContent-Disposition: form-data; name="model"\r\n'
+            b"\r\nmywhisper\r\n--xyz--\r\n")
+        cases = [
+            ("/v1/chat/completions", b'{"model": "mymodel"}',
+                "application/json", "Could not decode the request body."),
+            ("/v1/messages", b'{"model": "mymodel"}',
+                "application/json", "Could not decode the request body."),
+            ("/v1/audio/transcriptions", form,
+                "multipart/form-data; boundary=xyz",
+                "Malformed multipart/form-data body."),
+            ("/v1/files/convert", form,
+                "multipart/form-data; boundary=xyz",
+                "Malformed multipart/form-data body."),
+        ]
+        broken = aiohttp.web.RequestPayloadError("injected")
+        with mock.patch.object(aiohttp.web.BaseRequest, "json",
+                side_effect=broken), mock.patch.object(
+                aiohttp.web.BaseRequest, "post", side_effect=broken):
+            for path, body, content_type, expected in cases:
+                with self.subTest(path=path):
+                    msg = await self._assert_400(
+                        self._raw(path, body, content_type), path)
+                    self.assertEqual(msg, expected)
+
     async def test_failed_multipart_releases_spooled_files(self):
         # The file part is spooled to a temp file before a later part fails
         # the parse. That file must be released (and so closed) right away,
