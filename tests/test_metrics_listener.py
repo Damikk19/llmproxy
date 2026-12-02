@@ -302,6 +302,61 @@ class TestCompatModePaths(unittest.IsolatedAsyncioTestCase):
                 os.unlink(db_path)
 
 
+class TestOverlappingMetricsPath(unittest.IsolatedAsyncioTestCase):
+    """A templated metrics path that also matches API paths must not take
+    CORS away from the API: only the metrics responses lose it."""
+
+    CASES = (
+        # (configured path, a path only the metrics serve)
+        ("/{x:.*}", "/anything"),
+        ("/v1/{x}", "/v1/anything"),
+    )
+
+    def setUp(self):
+        warnings.simplefilter("ignore", category=aiohttp.web.NotAppKeyWarning)
+
+    async def test_api_keeps_cors_metrics_do_not(self):
+        def preflight(method):
+            return dict(ORIGIN, **{"Access-Control-Request-Method": method})
+
+        for configured, metrics_only in self.CASES:
+            fd, db_path = tempfile.mkstemp()
+            app = await create_app(_cfg(db_path, path=configured))
+            try:
+                async with aiohttp.test_utils.TestClient(
+                        aiohttp.test_utils.TestServer(app)) as client:
+                    # The API, as before: CORS on its responses and on the
+                    # preflights of its routes.
+                    for method, path, headers in (
+                            ("GET", "/readyz", ORIGIN),
+                            ("OPTIONS", "/readyz", preflight("GET")),
+                            ("OPTIONS", "/v1/chat/completions",
+                                preflight("POST")),
+                            ("OPTIONS", "/v1/models", preflight("GET"))):
+                        with self.subTest(configured=configured, path=path,
+                                method=method):
+                            res = await client.request(method, path,
+                                headers=headers)
+                            self.assertEqual(res.status, 200)
+                            self.assertEqual(res.headers.get(
+                                "Access-Control-Allow-Origin"), "*")
+                    # The metrics: no CORS, also on their preflight.
+                    for method, headers in (("GET", ORIGIN),
+                            ("OPTIONS", preflight("GET"))):
+                        with self.subTest(configured=configured,
+                                path=metrics_only, method=method):
+                            res = await client.request(method, metrics_only,
+                                headers=headers)
+                            self.assertEqual(res.status, 200)
+                            if method == "GET":
+                                self.assertIn("llmproxy_", await res.text())
+                            for name in CORS_HEADERS:
+                                self.assertNotIn(name, res.headers)
+            finally:
+                os.close(fd)
+                os.unlink(db_path)
+
+
 class TestDisabled(_AppTestCase):
     async def get_application(self):
         self.port = aiohttp.test_utils.unused_port()

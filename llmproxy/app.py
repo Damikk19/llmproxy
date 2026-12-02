@@ -58,22 +58,45 @@ async def add_request_id_header(req, handler):
     return res
 
 
+async def _is_metrics_response(req, preflight):
+    """Whether the response is the metrics endpoint's (it gets no CORS).
+
+    Decided by the route the router picked, not by the path alone: a
+    templated metrics path such as "/{x:.*}" also matches API paths, and
+    those must keep their CORS headers. A preflight (OPTIONS answered from
+    a 405) has no route; it is the metrics' only when no other resource
+    matches its path.
+    """
+    resource = req.app.get("metrics_resource")
+    if resource is None:
+        return False
+    if req.match_info.route.resource is resource:
+        return True
+    if not preflight:
+        return False
+    matched = False
+    for other in req.app.router.resources():
+        _, allowed_methods = await other.resolve(req)
+        if allowed_methods:
+            if other is not resource:
+                return False
+            matched = True
+    return matched
+
+
 @aiohttp.web.middleware
 async def add_cors_headers(req, handler):
+    preflight = False
     try:
         res = await handler(req)
     except aiohttp.web.HTTPMethodNotAllowed as e:
         if e.method != "OPTIONS":
             raise
         res = aiohttp.web.Response()
+        preflight = True
     # Metrics are for the scraper, never for a browser on another origin.
-    # Recognised by their route, for any method (so the preflight too), not
-    # by comparing paths: path = "" is served at "/" and a path may be a
-    # template, and the route matches exactly what the router serves.
-    if (resource := req.app.get("metrics_resource")) is not None:
-        _, allowed_methods = await resource.resolve(req)
-        if allowed_methods:
-            return res
+    if await _is_metrics_response(req, preflight):
+        return res
     res.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
     res.headers["Access-Control-Expose-Headers"] = budget.EXPOSE_HEADERS
     if o := req.app["config"].get("http_origin"):
